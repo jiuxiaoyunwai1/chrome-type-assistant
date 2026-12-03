@@ -92,6 +92,7 @@ function initType(saved) {
   $('speed').value = (saved.zt_speed && SPEEDS[saved.zt_speed]) ? saved.zt_speed : 'normal';
   $('clear').checked = !!saved.zt_clear;
   $('dock').checked = saved.zt_dock !== false;
+  $('autoPanel').checked = saved.zt_auto_panel !== false;
   if (typeof saved.zt_text === 'string' && saved.zt_text) $('text').value = saved.zt_text;
   updateCount();
 
@@ -111,6 +112,7 @@ function bindTypeEvents() {
   $('speed').addEventListener('change', () => chrome.storage.local.set({ zt_speed: $('speed').value }));
   $('clear').addEventListener('change', () => chrome.storage.local.set({ zt_clear: $('clear').checked }));
   $('dock').addEventListener('change', () => chrome.storage.local.set({ zt_dock: $('dock').checked }));
+  $('autoPanel').addEventListener('change', () => chrome.storage.local.set({ zt_auto_panel: $('autoPanel').checked }));
   $('text').addEventListener('input', () => {
     updateCount();
     chrome.storage.local.set({ zt_text: $('text').value });

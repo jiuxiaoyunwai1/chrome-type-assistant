@@ -28,7 +28,9 @@
   let lastEditable = null;
   let lastFocusAt = 0;
   let session = null;
-  let settings = { delay: 45, jitter: 35, clear: false };
+  let remoteTarget = null;   // 顶层 frame 记录：子 frame 里最近聚焦的输入框
+  let remoteTyping = false;  // 顶层 frame：录入正在子 frame 里进行
+  let settings = { delay: 45, jitter: 35, clear: false, autoPanel: true };
 
   /* ---------------- 与后台通信 ---------------- */
 
@@ -69,14 +71,19 @@
   }
 
   function loadSettings() {
-    chrome.storage.local.get(['zt_speed', 'zt_clear'], (o) => {
+    chrome.storage.local.get(['zt_speed', 'zt_clear', 'zt_auto_panel'], (o) => {
       const preset = SPEEDS[o.zt_speed] || SPEEDS.normal;
-      settings = { delay: preset.delay, jitter: preset.jitter, clear: !!o.zt_clear };
+      settings = {
+        delay: preset.delay,
+        jitter: preset.jitter,
+        clear: !!o.zt_clear,
+        autoPanel: o.zt_auto_panel !== false
+      };
     });
   }
   loadSettings();
   chrome.storage.onChanged.addListener((ch) => {
-    if (ch.zt_speed || ch.zt_clear) loadSettings();
+    if (ch.zt_speed || ch.zt_clear || ch.zt_auto_panel) loadSettings();
   });
 
   /* ---------------- 目标识别 ---------------- */
@@ -124,15 +131,51 @@
     };
   }
 
+  /* 目标在 iframe 里时，算出它相对「顶层视口」的矩形。
+   * 顶层 frame 拿不到 iframe 内部的元素，只能靠子 frame 把坐标报上来，
+   * 面板才能真正贴着答题框显示，而不是被丢到屏幕角落。 */
+  function rectInTop(node) {
+    try {
+      const r = node.getBoundingClientRect();
+      const box = { left: r.left, top: r.top, width: r.width, height: r.height };
+      let w = window;
+      let guard = 0;
+      while (w !== w.parent && guard++ < 12) {
+        let fe = null;
+        try { fe = w.frameElement; } catch (e) { return null; } // 跨域访问不可用
+        if (!fe) return null;
+        const pr = fe.getBoundingClientRect();
+        box.left += pr.left;
+        box.top += pr.top;
+        w = w.parent;
+      }
+      return box;
+    } catch (e) {
+      return null;
+    }
+  }
+
   function markTarget(node) {
     const changed = lastEditable !== node;
     lastEditable = node;
     lastFocusAt = Date.now();
     publishState(true);
 
+    // 目标在子 frame（如超星富文本编辑器的 iframe）里：上报给顶层，
+    // 让右下角控制台也能显示出目标，并能从这里发起录入
+    if (window.top !== window.self) {
+      bg({
+        type: 'ZT_TARGET',
+        info: describe(node),
+        ts: lastFocusAt,
+        rect: rectInTop(node),
+        frameId: myFrameId
+      });
+    }
+
     if (changed) {
       // 录入脚本自己 focus 同一个目标时，不能被当成"用户换框"而中断会话
-      if (session && session.el !== node) stopSession();
+      if (session && session.el !== node) stopSession('target-changed');
       bg({ type: 'ZT_STOP_OTHERS' });
       // 换题后，上一题留下的答案不能带进新题
       if (panel.bufferOwner && panel.bufferOwner !== node) panel.dropBuffer();
@@ -146,22 +189,61 @@
       }
       dock.sync();
     }
+
+    // 每次聚焦可编辑元素都尝试浮出面板（面板已开 / 正在录入时自动跳过）。
+    // 放在 changed 判断之外：关掉面板后重新点同一个框，也能再弹回来。
+    autoShowPanel(node);
   }
 
+  /* 聚焦输入框 / 点一下答题区，就把录入面板浮出来。
+   * 以前只有点右下角小圆钮才会出现，很多人以为扩展没生效（超星就是这样）。
+   * 加 260ms 防抖：拖选文字、连续点来点去时不会闪一堆面板。 */
+  let autoPanelTimer = 0;
+  function autoShowPanel(node) {
+    if (settings.autoPanel === false) return;
+    if (panel.open) return;
+    if (session) return;
+    // 目标在 iframe 里：面板必须在顶层显示，否则会被 iframe 边界裁掉。
+    // 这里只负责把坐标报上去，由顶层收到 ZT_TARGET_REMOTE 后弹面板。
+    if (window.top !== window.self) return;
+    clearTimeout(autoPanelTimer);
+    autoPanelTimer = setTimeout(() => {
+      if (panel.open || session) return;
+      if (node && node.isConnected) {
+        panel.show(node);
+        dock.setExpanded(false);
+        return;
+      }
+      if (remoteTarget && remoteTarget.info) {
+        panel.show(null, remoteTarget.info);
+        dock.setExpanded(false);
+      }
+    }, 260);
+  }
+
+  let lastTrackEvt = null;
   function track(e) {
     // 自己合成的键盘事件不能算“用户聚焦”，否则录入过程中会把旧框的时间戳一直刷新
     if (!e || e.__ztSynthetic) return;
+    // window 和 document 上各绑了一份，同一个事件只处理一次
+    if (lastTrackEvt === e) return;
+    lastTrackEvt = e;
     const path = (typeof e.composedPath === 'function' && e.composedPath()) || [];
     for (const node of path) {
       if (node && node.nodeType === 1 && isEditable(node)) { markTarget(node); return; }
     }
     if (isEditable(e.target)) markTarget(e.target);
   }
-  document.addEventListener('focusin', track, true);
-  document.addEventListener('pointerdown', track, true);
+
+  /* 事件绑定统一由 bindGlobalEvents() 负责，见文件末尾。
+   * 原因：有些页面（典型如超星学习通的 UEditor 答题框）会先建一个 about:blank 的 iframe，
+   * 再用 document.write 把整个文档换掉。按 HTML 规范，document.open() 会清空
+   * window 和 document 上已注册的事件监听 —— 绑在旧文档上的监听器全部失效，
+   * 于是点击编辑区后完全识别不到目标，表现为“输入框无法命中”。
+   * 文档被替换后必须重新绑定，所以这里只放函数定义。 */
 
   // 焦点进入子 iframe 时，本 frame 里记的输入框作废，避免把字打进别的框
-  document.addEventListener('focusout', () => {
+  function onFocusOut() {
     setTimeout(() => {
       const ae = deepActive();
       if (ae && ae.tagName === 'IFRAME') {
@@ -170,7 +252,7 @@
         publishState(false);
       }
     }, 0);
-  }, true);
+  }
 
   function getTarget() {
     if (panel.open && panel.anchor && panel.anchor.isConnected) return panel.anchor;
@@ -273,7 +355,12 @@
 
   function insertOneChar(el, ch) {
     if (el.isContentEditable) {
-      if (!safeExec(ch)) insertContentEditableFallback(el, ch);
+      // execCommand 返回 true 但实际没插进去是常见现象（UEditor 这类富文本尤其明显，
+      // 光标/选区没落在编辑区里时它照样返回 true）。所以这里比对插入前后的内容再决定兜底。
+      const before = el.innerHTML.length;
+      const ok = safeExec(ch);
+      if (ok && el.innerHTML.length !== before) return;
+      insertContentEditableFallback(el, ch);
       return;
     }
     const before = el.value;
@@ -346,13 +433,16 @@
     try { el.dispatchEvent(ev); } catch (e) { /* ignore */ }
   }
 
-  function stopSession() {
-    if (session) session.stop = true;
+  function stopSession(reason) {
+    if (session) {
+      session.stop = true;
+      window.__ztLastStop = (reason || 'unknown') + ' @' + (session.done || 0);
+    }
   }
 
   async function runTyping(el, rawText, opts) {
-    stopSession();
-    const s = { stop: false, el };
+    stopSession('restart');
+    const s = { stop: false, el, done: 0 };
     session = s;
 
     const perChar = Math.max(0, Number(opts && opts.delay) || 0);
@@ -361,6 +451,8 @@
     const chars = Array.from(String(rawText == null ? '' : rawText));
     const list = multiLine ? chars : chars.filter((c) => c !== '\n' && c !== '\r');
 
+    // 目标是 iframe 里的编辑区时，先把该 frame 激活，否则 execCommand 会「成功但没插入」
+    try { if (window.top !== window.self) window.focus(); } catch (e) { /* ignore */ }
     try { el.focus({ preventScroll: true }); } catch (e) { /* ignore */ }
     await sleep(30);
     if (s.stop) { if (session === s) session = null; return false; }
@@ -371,6 +463,16 @@
     panel.setState('typing');
     panel.setProgress(0, list.length);
 
+    // 录入跑在子 frame 里时，把进度回传给顶层，让顶层面板/控制台也能看到进度
+    let lastReport = 0;
+    const report = (done, total, running) => {
+      if (window.top === window.self) return;
+      const now = Date.now();
+      if (running && done < total && now - lastReport < 200) return;
+      lastReport = now;
+      bg({ type: 'ZT_PROGRESS', done, total, running });
+    };
+
     let i = 0;
     for (; i < list.length; i++) {
       if (s.stop) break;
@@ -378,7 +480,9 @@
       fireKey(el, 'keydown', ch);
       insertOneChar(el, ch);
       fireKey(el, 'keyup', ch);
+      s.done = i + 1;
       panel.setProgress(i + 1, list.length);
+      report(i + 1, list.length, true);
 
       const d = perChar <= 0 ? 0 : perChar * (1 + (Math.random() * 2 - 1) * (jitter / 100));
       if (d > 0) await sleep(d);
@@ -387,6 +491,7 @@
 
     const completed = !s.stop;
     if (session === s) session = null;
+    report(completed ? list.length : i, list.length, false);
 
     if (completed) {
       panel.setState('done');
@@ -412,6 +517,7 @@
     anchor: null,
     buffer: '',
     bufferOwner: null, // buffer 属于哪个输入框；换题后旧答案必须丢弃
+    remote: false,     // 目标在子 frame 里，本 frame 没有可直接操作的元素
     els: {},
     timer: 0,
 
@@ -580,13 +686,23 @@
 
     async handleGo() {
       this.cancelAutoHide();
-      if (session) { stopSession(); return; }
+      if (session || remoteTyping) {
+        stopSession('go-toggle');
+        remoteTyping = false;
+        bg({ type: 'ZT_STOP_OTHERS' }); // 录入跑在子 frame 里时，靠这条消息停掉它
+        this.setState('idle');
+        this.setMeta('已停止');
+        return;
+      }
 
       const el = this.anchor && this.anchor.isConnected ? this.anchor : getTarget();
       if (!el) {
+        // 目标在子 frame 里：本 frame 没有元素，交给后台把内容路由到那个 frame 去录
+        if (this.remote || (remoteTarget && remoteTarget.info)) return this.handleGoRemote();
         this.setMeta('请先在页面里点一下要填的输入框', 'err');
         return;
       }
+      this.remote = false;
       this.anchor = el;
       // 目标换了但内容还是上一题的：丢弃，要求重新粘贴
       if (this.buffer && this.bufferOwner && this.bufferOwner !== el) {
@@ -611,6 +727,47 @@
       await bg({ type: 'ZT_STOP_OTHERS' });
       this.setMeta(`录入中 0 / ${Array.from(this.buffer).length}`);
       runTyping(el, this.buffer, { delay: settings.delay, jitter: settings.jitter, clear: settings.clear });
+    },
+
+    // 目标在子 frame 里（超星富文本编辑器、各类 iframe 答题框）：内容交给后台转发
+    async handleGoRemote() {
+      if (!this.buffer) {
+        this.setMeta('正在读取剪贴板…');
+        const text = await readClipboard();
+        if (!text) {
+          this.setMeta('剪贴板为空或读取失败，请在面板输入框里粘贴', 'err');
+          return;
+        }
+        this.buffer = text;
+        if (this.els.paste) this.els.paste.value = text;
+        this.els.cnt.textContent = `${Array.from(text).length}`;
+      }
+      const total = Array.from(this.buffer).length;
+      this.remote = true;
+      this.setMeta(`正在定位答题区… 0 / ${total}`);
+      remoteTyping = true;
+      dock.sync();
+
+      const opts = { delay: settings.delay, jitter: settings.jitter, clear: settings.clear };
+      // 优先直连：答题框所在的 frame 上报目标时已经把自己的 frameId 带过来了，
+      // 直接投递即可，不用再全页扫一遍（超星的十几个 iframe 会把这个扫描拖到超时）。
+      let r = null;
+      if (remoteTarget && remoteTarget.frameId != null) {
+        r = await bg({ type: 'ZT_TYPE_TO', frameId: remoteTarget.frameId, text: this.buffer, opts });
+      }
+      if (!r || !r.ok) {
+        r = await bg({ type: 'ZT_TYPE_ANY', text: this.buffer, opts });
+      }
+      if (!r || !r.ok) {
+        remoteTyping = false;
+        this.setState('idle');
+        this.setMeta('没找到目标输入框，请重新点一下题目里的答题区', 'err');
+        dock.sync();
+        return;
+      }
+      this.setState('typing');
+      this.setProgress(0, total);
+      this.setMeta(`录入中 0 / ${total}`);
     },
 
     setMeta(text, kind) {
@@ -640,7 +797,7 @@
       if (session) this.setMeta(`录入中 ${done} / ${total}`);
     },
 
-    show(el) {
+    show(el, remoteInfo) {
       // 先取消上一次录入排队的自动收起，否则它会在本次打开后把面板关掉
       this.cancelAutoHide();
       this.build();
@@ -654,12 +811,21 @@
       this.setState('idle');
       this.els.cnt.textContent = this.buffer ? `${Array.from(this.buffer).length}` : '';
       const target = this.anchor || getTarget();
+      const info = remoteInfo || (remoteTarget && remoteTarget.info) || null;
       if (target) {
         this.anchor = target;
+        this.remote = false;
         const d = describe(target);
         this.targetLabel = d.placeholder || d.label;
         this.setMeta(`目标：${this.targetLabel}`);
+      } else if (info) {
+        // 目标在子 frame 里，本 frame 拿不到元素，只能按描述显示并发起跨 frame 录入
+        this.anchor = null;
+        this.remote = true;
+        this.targetLabel = info.placeholder || info.label || '';
+        this.setMeta(`目标：${this.targetLabel}`);
       } else {
+        this.remote = false;
         this.setMeta('请先在页面里点一下要填的输入框', 'err');
       }
       positionPanel();
@@ -671,7 +837,7 @@
 
     hide() {
       this.cancelAutoHide();
-      if (session) stopSession();
+      if (session) stopSession('panel-hide');
       this.open = false;
       // 保留手动粘贴的内容，关闭面板后重新打开还能继续用
       this.anchor = null;
@@ -819,19 +985,18 @@
     sync() {
       if (!this.els.target) return;
       const el = getTarget();
-      if (el) {
-        const d = describe(el);
-        this.els.target.textContent = `目标：${d.placeholder || d.label}`;
+      const info = el ? describe(el) : (remoteTarget && remoteTarget.info) || null;
+      if (info) {
+        this.els.target.textContent = `目标：${info.placeholder || info.label}`;
         this.els.target.title = this.els.target.textContent;
       } else {
         this.els.target.textContent = '未定位输入框';
         this.els.target.title = '';
       }
-      const typing = !!session;
+      const typing = !!session || remoteTyping;
       this.els.start.textContent = typing ? '停止录入' : '开始录入';
       this.els.start.className = 'ctl ' + (typing ? 'stop' : 'ghost');
-      if (session) {
-        const n = Array.from(this.buffer || '').length;
+      if (typing) {
         this.els.status.textContent = `录入中…`;
       } else if (panel.buffer) {
         this.els.status.textContent = `已就绪 ${Array.from(panel.buffer).length} 字`;
@@ -847,19 +1012,23 @@
       }
       const el = getTarget();
       if (el) panel.show(el);
+      else if (remoteTarget && remoteTarget.info) panel.show(null, remoteTarget.info);
       else panel.show();
       this.sync();
     },
 
     handleStart() {
-      if (session) {
-        stopSession();
+      if (session || remoteTyping) {
+        stopSession('dock-stop');
+        remoteTyping = false;
+        bg({ type: 'ZT_STOP_OTHERS' }); // 录入在子 frame 里跑，用这条停掉它
         this.sync();
         return;
       }
       if (!panel.open) {
         const el = getTarget();
         if (el) panel.show(el);
+        else if (remoteTarget && remoteTarget.info) panel.show(null, remoteTarget.info);
       }
       panel.handleGo().then(() => this.sync()).catch(() => {});
     }
@@ -877,8 +1046,33 @@
 
   function positionPanel() {
     const host = panel.host;
+    if (!host || !host.isConnected) return;
     const el = panel.anchor;
-    if (!host || !host.isConnected || !el || !el.isConnected) return;
+
+    // 目标在子 frame 里，本 frame 拿不到元素：用子 frame 报上来的坐标贴着它显示
+    if (!el) {
+      const W = 268;
+      const H = host.offsetHeight || 128;
+      const rr = (remoteTarget && remoteTarget.rect) || null;
+      host.style.position = 'fixed';
+      if (rr && rr.width) {
+        let left = rr.left;
+        if (left + W > window.innerWidth - 8) left = Math.max(8, window.innerWidth - W - 8);
+        if (left < 8) left = 8;
+        let top = rr.top + rr.height + 8;
+        if (top + H > window.innerHeight - 8) top = Math.max(8, rr.top - H - 8);
+        if (top < 8) top = 8;
+        host.style.left = Math.round(left) + 'px';
+        host.style.top = Math.round(top) + 'px';
+        return;
+      }
+      // 连坐标都拿不到（跨域 iframe）：贴右下角悬浮
+      host.style.left = Math.max(8, window.innerWidth - W - 16) + 'px';
+      host.style.top = Math.max(8, window.innerHeight - H - 76) + 'px';
+      return;
+    }
+    if (!el.isConnected) return;
+    host.style.position = 'absolute';
 
     const rect = el.getBoundingClientRect();
     const W = 268;
@@ -906,8 +1100,88 @@
     clearTimeout(posTimer);
     posTimer = setTimeout(positionPanel, 60);
   }
-  window.addEventListener('scroll', scheduleReposition, true);
-  window.addEventListener('resize', scheduleReposition);
+
+  /* 事件绑定：document.write 换掉文档后自动重新绑定。
+   * document.open() 会清空 window / document 上的全部事件监听，
+   * 所以不能只在脚本开头绑一次，必须盯着 document 有没有被换过。 */
+  /* 事件绑定：每 300ms 幂等地补绑一次。
+   * 为什么不能只在开头绑一次：document.write / document.open() 会清空 window 与
+   * document 上的全部事件监听，但 **不会换掉 Document 对象**（身份比对检测不到）。
+   * 超星学习通的 UEditor 答题框正是这种结构 —— 表现为点击编辑区完全识别不到目标。
+   * addEventListener 对「同一个函数 + 同样的捕获标志」是幂等的，重复调用不会重复触发，
+   * 所以定时补绑既安全又能自动从监听被清空的状态里恢复。 */
+  let boundRoot = null;
+  let replaceCount = 0;
+  let bindErr = '';
+
+  /* 节点自愈：老站点（超星就是典型）会整块替换 body 甚至重写文档，
+   * 把我们插进去的 host 一起冲掉 —— 表现就是「扩展像没装一样，悬浮窗不见了」。
+   * 每 300ms 检查一次，掉了就按当前状态重建。 */
+  let healing = false;
+  function ensureNodes() {
+    if (healing) return;
+    healing = true;
+    try {
+      if (window.top === window.self && dock.enabled &&
+          (!dock.host || !dock.host.isConnected)) {
+        dock.host = null;
+        dock.root = null;
+        dock.els = {};
+        dock.build();
+      }
+      if (panel.open && (!panel.host || !panel.host.isConnected)) {
+        const el = getTarget();
+        const info = (remoteTarget && remoteTarget.info) || null;
+        panel.open = false;
+        panel.host = null;
+        panel.root = null;
+        panel.els = {};
+        if (el || info) panel.show(el, el ? null : info);
+      }
+    } catch (e) {
+      bindErr = (e && e.message) ? e.message : String(e);
+    } finally {
+      healing = false;
+    }
+  }
+
+  function ensureEvents() {
+    const root = document.documentElement || null;
+    let replaced = false;
+    if (boundRoot !== null && root !== null && boundRoot !== root) {
+      replaced = true;
+      replaceCount++;
+    }
+    boundRoot = root;
+
+    try {
+      if (replaced) {
+        // 旧文档里的面板/控制台节点已经不可用了，清掉引用以便按需重建
+        panel.host = null;
+        panel.root = null;
+        panel.els = {};
+        panel.open = false;
+        dock.host = null;
+        dock.root = null;
+        dock.els = {};
+      }
+
+      window.addEventListener('focusin', track, true);
+      window.addEventListener('pointerdown', track, true);
+      document.addEventListener('focusin', track, true);
+      document.addEventListener('pointerdown', track, true);
+      window.addEventListener('focusout', onFocusOut, true);
+      document.addEventListener('focusout', onFocusOut, true);
+      window.addEventListener('scroll', scheduleReposition, true);
+      window.addEventListener('resize', scheduleReposition);
+
+      ensureNodes();
+    } catch (e) {
+      bindErr = (e && e.message) ? e.message : String(e);
+    }
+  }
+  ensureEvents();
+  setInterval(ensureEvents, 300);
 
   /* ---------------- 消息处理 ---------------- */
 
@@ -930,9 +1204,61 @@
     if (msg.type === 'ZT_SHOW_PANEL') {
       if (!shouldAnswer(msg)) return;
       const el = getTarget();
-      if (!el) return;
-      panel.show(el);
-      sendResponse({ ok: true, info: describe(el) });
+      const info = msg.info || (remoteTarget && remoteTarget.info) || null;
+      if (!el && !info) return;
+      panel.show(el, el ? null : info);
+      sendResponse({ ok: true, info: el ? describe(el) : info });
+      return;
+    }
+
+    // 子 frame 上报的目标：顶层控制台据此显示，并支持从这里发起录入
+    if (msg.type === 'ZT_TARGET_REMOTE') {
+      if (window.top !== window.self) return;
+      remoteTarget = {
+        info: msg.info || null,
+        rect: msg.rect || null,
+        frameId: (typeof msg.frameId === 'number' ? msg.frameId : null),
+        ts: msg.ts || Date.now()
+      };
+      if (panel.open && !panel.anchor && remoteTarget.info) {
+        const d = remoteTarget.info;
+        panel.remote = true;
+        panel.targetLabel = d.placeholder || d.label || '';
+        panel.setMeta(`目标：${panel.targetLabel}`);
+        positionPanel();
+      } else if (!panel.open && settings.autoPanel !== false && !session && remoteTarget.info) {
+        // 答题框在 iframe 里（超星富文本编辑器就是）：顶层替它把面板浮到编辑区旁边
+        clearTimeout(autoPanelTimer);
+        autoPanelTimer = setTimeout(() => {
+          if (panel.open || session) return;
+          if (!remoteTarget || !remoteTarget.info) return;
+          panel.show(null, remoteTarget.info);
+          dock.setExpanded(false);
+        }, 260);
+      }
+      dock.sync();
+      sendResponse({ ok: true });
+      return;
+    }
+
+    // 子 frame 的录入进度：顶层把状态同步到面板/控制台
+    if (msg.type === 'ZT_PROGRESS') {
+      if (window.top !== window.self) return;
+      remoteTyping = !!msg.running;
+      if (msg.running) {
+        if (panel.open) {
+          panel.setState('typing');
+          panel.setProgress(msg.done || 0, msg.total || 0);
+        }
+      } else {
+        if (panel.open) {
+          panel.setState(msg.total ? 'done' : 'idle');
+          panel.setMeta(msg.total ? `已完成 ${msg.total} 个字符` : '已停止');
+          panel.scheduleAutoHide(2200);
+        }
+      }
+      dock.sync();
+      sendResponse({ ok: true });
       return;
     }
 
@@ -948,8 +1274,9 @@
       const el = getTarget();
       if (!el) return;
       sendResponse({ ok: true, info: describe(el) });
-      // 从弹窗备用入口触发时，也在页面上给出可见的进度面板
-      if (!panel.open) panel.show(el);
+      // 从弹窗备用入口触发时，也在页面上给出可见的进度面板。
+      // 顶层已经有一份面板了，子 frame 里不再重复弹一个（否则会被 iframe 边界裁掉）
+      if (!panel.open && window.top === window.self) panel.show(el);
       if (msg.text) {
         panel.buffer = msg.text;
         panel.bufferOwner = el;
@@ -964,7 +1291,7 @@
         sendResponse({ ok: true, skipped: true });
         return;
       }
-      stopSession();
+      stopSession('zt-stop');
       sendResponse({ ok: true });
       return;
     }
@@ -978,4 +1305,8 @@
     return true;
   };
   window.__ztPanel = () => panel;
+  window.__ztRebind = ensureEvents;                  // 手动补绑（测试用）
+  window.__ztBound = () => boundRoot === (document.documentElement || null);
+  window.__ztBindInfo = () => ({ replaced: replaceCount, err: bindErr });
+  window.__ztSession = () => (session ? { stop: session.stop, done: session.done } : null);
 })();
