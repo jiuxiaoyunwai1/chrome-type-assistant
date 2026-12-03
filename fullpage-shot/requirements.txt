@@ -1,0 +1,4 @@
+# 命令行脚本依赖（Python 3.9+）
+# 使用系统已安装的 Chrome / Edge 时无需 playwright install
+playwright>=1.40
+pillow>=10.0

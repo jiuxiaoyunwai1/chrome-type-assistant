@@ -2,53 +2,107 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
-<title>逐字录入助手</title>
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>逐字录入 · 整页截图助手</title>
 <link rel="stylesheet" href="popup.css" />
 </head>
 <body>
   <header class="head">
-    <span class="logo"></span>
-    <div>
-      <h1>逐字录入助手</h1>
-      <p class="sub">贴在输入框旁的逐字录入面板</p>
+    <span class="logo" aria-hidden="true"></span>
+    <div class="head-text">
+      <h1>逐字录入 · 整页截图助手</h1>
+      <p class="sub" id="pageTitle">正在读取页面…</p>
     </div>
   </header>
 
-  <div class="target" id="target">
-    <span class="dot"></span>
-    <span class="target-text">正在定位输入框…</span>
-  </div>
+  <nav class="tabs" role="tablist">
+    <button type="button" class="tab on" data-tab="type" role="tab">逐字录入</button>
+    <button type="button" class="tab" data-tab="shot" role="tab">整页截图</button>
+  </nav>
 
-  <button id="showPanel" class="primary big">在页面显示录入面板</button>
-  <p class="tip">面板会出现在你刚点过的输入框旁边：<b>读取剪贴板 → 开始录入</b>。</p>
-
-  <section class="settings">
-    <div class="row">
-      <label for="speed">录入速度</label>
-      <select id="speed">
-        <option value="slow">稳妥 · 90ms/字</option>
-        <option value="normal" selected>标准 · 45ms/字</option>
-        <option value="fast">快速 · 15ms/字</option>
-        <option value="turbo">极速 · 2ms/字</option>
-      </select>
+  <!-- ==================== 逐字录入 ==================== -->
+  <section id="panel-type" class="panel">
+    <div class="target" id="target">
+      <span class="dot"></span>
+      <span class="target-text" id="targetText">正在定位输入框…</span>
     </div>
-    <label class="check">
-      <input type="checkbox" id="clear" />
-      <span>录入前清空输入框原有内容</span>
-    </label>
+
+    <button id="showPanel" class="primary big" type="button">在页面显示录入面板</button>
+    <p class="tip">面板会出现在你刚点过的输入框旁边：<b>读取剪贴板 → 开始录入</b>。</p>
+
+    <section class="settings">
+      <div class="row">
+        <label for="speed">录入速度</label>
+        <select id="speed">
+          <option value="slow">稳妥 · 90ms/字</option>
+          <option value="normal" selected>标准 · 45ms/字</option>
+          <option value="fast">快速 · 15ms/字</option>
+          <option value="turbo">极速 · 2ms/字</option>
+        </select>
+      </div>
+      <label class="check">
+        <input type="checkbox" id="clear" />
+        <span>录入前清空输入框原有内容</span>
+      </label>
+    </section>
+
+    <details class="fold">
+      <summary>备用：直接粘贴内容录入</summary>
+      <textarea id="text" spellcheck="false" placeholder="面板读取剪贴板失败时，可把内容粘贴到这里"></textarea>
+      <div class="fallback-foot">
+        <span id="count">0 字</span>
+        <button id="start" class="ghost" type="button">开始录入</button>
+      </div>
+    </details>
+
+    <p class="status" id="typeStatus"></p>
+    <p class="note">先在网页点一下目标输入框，再打开本弹窗。</p>
   </section>
 
-  <details class="fallback">
-    <summary>备用：直接粘贴内容录入</summary>
-    <textarea id="text" spellcheck="false" placeholder="面板读取剪贴板失败时，可把内容粘贴到这里"></textarea>
-    <div class="fallback-foot">
-      <span id="count">0 字</span>
-      <button id="start" class="ghost">开始录入</button>
+  <!-- ==================== 整页截图 ==================== -->
+  <section id="panel-shot" class="panel" hidden>
+    <div class="field">
+      <span class="label">清晰度</span>
+      <div class="seg" id="dprSeg">
+        <button type="button" data-v="1">1x</button>
+        <button type="button" data-v="2" class="on">2x</button>
+        <button type="button" data-v="3">3x</button>
+      </div>
+      <div class="hint" id="dprHint">1440 CSS 宽 × 2 ≈ 2880px 宽</div>
     </div>
-  </details>
 
-  <p class="status" id="status"></p>
-  <p class="note">用法：先在网页点一下目标输入框，再点工具栏图标。</p>
+    <div class="field">
+      <span class="label">输出格式</span>
+      <div class="seg" id="fmtSeg">
+        <button type="button" data-v="png" class="on">PNG 长图</button>
+        <button type="button" data-v="pdf">PDF</button>
+      </div>
+    </div>
+
+    <div class="field">
+      <label class="label" for="hide">隐藏元素（可选）</label>
+      <input id="hide" type="text" spellcheck="false" placeholder="#cookie-banner, .chat-widget" />
+    </div>
+
+    <div class="field checks">
+      <label class="check"><input type="checkbox" id="prescroll" checked /> 预滚动，加载懒加载图片</label>
+      <label class="check"><input type="checkbox" id="saveas" /> 每次询问保存位置</label>
+    </div>
+
+    <button id="go" class="primary big" type="button">截取整页</button>
+    <p class="status boxed" id="shotStatus">准备就绪</p>
+
+    <details class="fold">
+      <summary>使用说明 / 注意事项</summary>
+      <div class="help">
+        <p><b>原理：</b>通过 CDP <code>Page.captureScreenshot</code> 一次渲染成图，不是滚动拼屏，无接缝；超长页面自动分段并用 canvas 拼接。</p>
+        <p><b>调试提示条：</b>截图时浏览器顶部会短暂出现「正在调试此浏览器」，这是 Chrome 对 <code>debugger</code> 权限的强制提示，结束后自动消失。</p>
+        <p><b>不支持：</b><code>chrome://</code>、<code>edge://</code>、扩展商店等受限页面；目标标签页若已打开 DevTools，请先关闭。本地 <code>file://</code> 页面需在扩展详情页打开「允许访问文件网址」。</p>
+        <p><b>注意：</b>截图过程中请勿关闭本弹窗；若总尺寸超过 canvas 上限，会改为保存多个分段 PNG。</p>
+        <p><b>隐私：</b>全部在本机完成，不上传任何数据。</p>
+      </div>
+    </details>
+  </section>
 
   <script src="popup.js"></script>
 </body>
