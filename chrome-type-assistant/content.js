@@ -85,6 +85,11 @@
     if (!el || el.nodeType !== 1) return false;
     if (el.hasAttribute && el.hasAttribute('data-zt-temp')) return false; // 读剪贴板用的临时框
     if (el.hasAttribute && el.hasAttribute('data-zt-panel')) return false;
+    // 面板内部的手工粘贴框也是 textarea，不能被当成页面目标
+    if (el.hasAttribute && el.hasAttribute('data-zt-panel-field')) return false;
+    const shadowRoot = (typeof el.getRootNode === 'function' && el.getRootNode()) || null;
+    if (shadowRoot && shadowRoot.host && shadowRoot.host.hasAttribute &&
+        shadowRoot.host.hasAttribute('data-zt-panel')) return false;
     const tag = el.tagName;
     if (tag === 'TEXTAREA') return !el.disabled && !el.readOnly;
     if (tag === 'INPUT') {
@@ -131,7 +136,8 @@
       if (panel.open && panel.anchor !== node) {
         panel.anchor = node;
         const d = describe(node);
-        panel.setMeta(`目标：${d.placeholder || d.label}`);
+        panel.targetLabel = d.placeholder || d.label;
+        panel.setMeta(`目标：${panel.targetLabel}`);
         panel.setState('idle');
         positionPanel();
       }
@@ -476,7 +482,7 @@
             <button class="x" id="close" title="关闭">✕</button>
           </div>
           <div class="meta" id="meta">未读取内容</div>
-          <textarea class="paste" id="paste" spellcheck="false" placeholder="在这里粘贴要录入的内容，也可以点「读取剪贴板」"></textarea>
+          <textarea class="paste" id="paste" data-zt-panel-field="1" spellcheck="false" placeholder="在这里粘贴要录入的内容，也可以点「读取剪贴板」"></textarea>
           <div class="bar"><i id="fill"></i></div>
           <div class="foot">
             <button class="b2" id="read">读取剪贴板</button>
@@ -499,7 +505,12 @@
 
       // 防止点面板时把输入框的焦点/光标弄丢，但允许手动粘贴框正常聚焦与输入
       const keepFocus = (e) => {
-        if (e.target && e.target.tagName === 'TEXTAREA') return;
+        // 监听器挂在 shadow host 上，事件会重定向到 host，必须看完整路径
+        const path = (typeof e.composedPath === 'function' && e.composedPath()) || [];
+        for (const node of path) {
+          if (node && node.nodeType === 1 && node.hasAttribute &&
+              node.hasAttribute('data-zt-panel-field')) return;
+        }
         e.preventDefault();
       };
       host.addEventListener('pointerdown', keepFocus, true);
@@ -509,7 +520,7 @@
         this.buffer = this.els.paste.value;
         const n = Array.from(this.buffer).length;
         this.els.cnt.textContent = n ? String(n) : '';
-        if (n) this.setMeta(`已粘贴 ${n} 个字符，可直接开始录入`);
+        if (n) this.setMeta(`目标：${this.targetLabel || '输入框'} · 已粘贴 ${n} 个字符`);
       });
 
       this.els.close.addEventListener('click', () => this.hide());
@@ -601,7 +612,8 @@
       if (target) {
         this.anchor = target;
         const d = describe(target);
-        this.setMeta(`目标：${d.placeholder || d.label}`);
+        this.targetLabel = d.placeholder || d.label;
+        this.setMeta(`目标：${this.targetLabel}`);
       } else {
         this.setMeta('请先在页面里点一下要填的输入框', 'err');
       }

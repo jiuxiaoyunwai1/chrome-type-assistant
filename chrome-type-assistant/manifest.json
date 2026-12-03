@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "逐字录入 · 整页截图助手",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "description": "逐字录入绕过网页禁止粘贴，整页高清长图 / PDF 本地截取，所有处理均在本机完成。",
   "minimum_chrome_version": "116",
   "permissions": [
