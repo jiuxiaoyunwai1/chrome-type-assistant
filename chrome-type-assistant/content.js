@@ -4,7 +4,7 @@
  *      execCommand 不可用时回退为改 value + 派发 input 事件（兼容 React/Vue 受控组件）。
  *
  * v1.1 变更：
- *   - 页面内浮动面板：读取剪贴板 / 开始录入 两个按钮，贴在目标输入框旁边
+ *   - 页面内浮动面板：手动粘贴输入框 + 读取剪贴板 / 开始录入，贴在目标输入框旁边
  *   - 每次开始前先通知后台停掉其它 frame 里还在跑的会话，杜绝“两个框同时进字”
  *   - 录入结束自动解绑，换框后不会打回上一个框
  */
@@ -442,6 +442,17 @@
             text-overflow:ellipsis;margin-bottom:7px;
           }
           .meta.err{color:#ff8b8b}
+          .paste{
+            width:100%;height:58px;box-sizing:border-box;resize:vertical;
+            margin:0 0 8px;padding:7px 8px;border-radius:8px;
+            border:1px solid rgba(255,255,255,.14);
+            background:rgba(255,255,255,.06);color:#f3f5fa;
+            font:12px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;
+            outline:none;user-select:text;
+          }
+          .paste::placeholder{color:#7b859c}
+          .paste:focus{border-color:#5b8bff;background:rgba(255,255,255,.09)}
+          .paste:disabled{opacity:.55;cursor:not-allowed}
           .bar{height:3px;border-radius:3px;background:rgba(255,255,255,.14);overflow:hidden;margin-bottom:9px}
           .bar i{display:block;height:100%;width:0;background:#5b8bff;border-radius:3px;transition:width .1s linear}
           .card.done .bar i{background:#3ecf8e}
@@ -465,6 +476,7 @@
             <button class="x" id="close" title="关闭">✕</button>
           </div>
           <div class="meta" id="meta">未读取内容</div>
+          <textarea class="paste" id="paste" spellcheck="false" placeholder="在这里粘贴要录入的内容，也可以点「读取剪贴板」"></textarea>
           <div class="bar"><i id="fill"></i></div>
           <div class="foot">
             <button class="b2" id="read">读取剪贴板</button>
@@ -478,16 +490,27 @@
         card: root.getElementById('card'),
         cnt: root.getElementById('cnt'),
         meta: root.getElementById('meta'),
+        paste: root.getElementById('paste'),
         fill: root.getElementById('fill'),
         read: root.getElementById('read'),
         go: root.getElementById('go'),
         close: root.getElementById('close')
       };
 
-      // 防止点面板时把输入框的焦点/光标弄丢
-      const keepFocus = (e) => e.preventDefault();
+      // 防止点面板时把输入框的焦点/光标弄丢，但允许手动粘贴框正常聚焦与输入
+      const keepFocus = (e) => {
+        if (e.target && e.target.tagName === 'TEXTAREA') return;
+        e.preventDefault();
+      };
       host.addEventListener('pointerdown', keepFocus, true);
       host.addEventListener('mousedown', keepFocus, true);
+
+      this.els.paste.addEventListener('input', () => {
+        this.buffer = this.els.paste.value;
+        const n = Array.from(this.buffer).length;
+        this.els.cnt.textContent = n ? String(n) : '';
+        if (n) this.setMeta(`已粘贴 ${n} 个字符，可直接开始录入`);
+      });
 
       this.els.close.addEventListener('click', () => this.hide());
       this.els.read.addEventListener('click', () => this.handleRead());
@@ -500,10 +523,11 @@
       this.setMeta('正在读取剪贴板…');
       const text = await readClipboard();
       if (!text) {
-        this.setMeta('读取失败，请在扩展弹窗里粘贴内容', 'err');
+        this.setMeta('读取失败，请在面板输入框里粘贴内容', 'err');
         return;
       }
       this.buffer = text;
+      if (this.els.paste) this.els.paste.value = text;
       this.setMeta(`已读取 ${Array.from(text).length} 个字符`);
       this.els.cnt.textContent = `${Array.from(text).length}`;
       if (this.anchor && this.anchor.isConnected) {
@@ -525,10 +549,11 @@
         this.setMeta('正在读取剪贴板…');
         const text = await readClipboard();
         if (!text) {
-          this.setMeta('剪贴板为空或读取失败，请在扩展弹窗里粘贴', 'err');
+          this.setMeta('剪贴板为空或读取失败，请在面板输入框里粘贴', 'err');
           return;
         }
         this.buffer = text;
+        if (this.els.paste) this.els.paste.value = text;
         this.els.cnt.textContent = `${Array.from(text).length}`;
       }
 
@@ -550,6 +575,7 @@
       this.els.card.classList.toggle('busy', state === 'typing');
       this.els.go.classList.toggle('stop', state === 'typing');
       this.els.go.textContent = state === 'typing' ? '停止' : '开始录入';
+      if (this.els.paste) this.els.paste.disabled = state === 'typing';
       if (state === 'typing') {
         this.els.meta.className = 'meta';
       }
@@ -568,6 +594,7 @@
       if (el) this.anchor = el;
       this.open = true;
       this.buffer = this.buffer || '';
+      if (this.els.paste) this.els.paste.value = this.buffer;
       this.setState('idle');
       this.els.cnt.textContent = this.buffer ? `${Array.from(this.buffer).length}` : '';
       const target = this.anchor || getTarget();
@@ -586,7 +613,7 @@
     hide() {
       if (session) stopSession();
       this.open = false;
-      this.buffer = '';
+      // 保留手动粘贴的内容，关闭面板后重新打开还能继续用
       this.anchor = null;
       if (this.host && this.host.parentNode) this.host.parentNode.removeChild(this.host);
       this.host = null;
@@ -670,7 +697,10 @@
       sendResponse({ ok: true, info: describe(el) });
       // 从弹窗备用入口触发时，也在页面上给出可见的进度面板
       if (!panel.open) panel.show(el);
-      if (msg.text) panel.buffer = msg.text;
+      if (msg.text) {
+        panel.buffer = msg.text;
+        if (panel.els.paste) panel.els.paste.value = msg.text;
+      }
       runTyping(el, msg.text, msg.opts).catch(() => {});
       return;
     }
