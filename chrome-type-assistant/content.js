@@ -85,6 +85,7 @@
     if (!el || el.nodeType !== 1) return false;
     if (el.hasAttribute && el.hasAttribute('data-zt-temp')) return false; // 读剪贴板用的临时框
     if (el.hasAttribute && el.hasAttribute('data-zt-panel')) return false;
+    if (el.hasAttribute && el.hasAttribute('data-zt-dock')) return false;
     // 面板内部的手工粘贴框也是 textarea，不能被当成页面目标
     if (el.hasAttribute && el.hasAttribute('data-zt-panel-field')) return false;
     const shadowRoot = (typeof el.getRootNode === 'function' && el.getRootNode()) || null;
@@ -143,6 +144,7 @@
         panel.setState('idle');
         positionPanel();
       }
+      dock.sync();
     }
   }
 
@@ -392,7 +394,8 @@
       // 自动解绑：结束就断开与这个输入框的关联，下次不会打回旧框
       if (panel.anchor === el) panel.anchor = null;
       if (lastEditable === el) { lastEditable = null; publishState(false); }
-      setTimeout(() => { if (!session) panel.hide(); }, 2200);
+      // 延迟隐藏必须可取消：否则旧定时器会在用户重新打开面板后把它关掉
+      panel.scheduleAutoHide(2200);
     } else {
       panel.setState('idle');
       panel.setMeta('已停止');
@@ -411,6 +414,21 @@
     bufferOwner: null, // buffer 属于哪个输入框；换题后旧答案必须丢弃
     els: {},
     timer: 0,
+
+    // 录完自动收起；重新打开/再次交互时取消，避免旧定时器关掉新面板
+    scheduleAutoHide(ms) {
+      this.cancelAutoHide();
+      this.timer = setTimeout(() => {
+        this.timer = 0;
+        if (!session && this.open) this.hide();
+      }, ms);
+    },
+    cancelAutoHide() {
+      if (this.timer) {
+        clearTimeout(this.timer);
+        this.timer = 0;
+      }
+    },
 
     // 丢弃上一题留下的内容，并同步清空面板输入框与计数
     dropBuffer() {
@@ -543,6 +561,7 @@
     },
 
     async handleRead() {
+      this.cancelAutoHide(); // 用户正在操作面板，取消待执行的自动收起
       this.setMeta('正在读取剪贴板…');
       const text = await readClipboard();
       if (!text) {
@@ -560,6 +579,7 @@
     },
 
     async handleGo() {
+      this.cancelAutoHide();
       if (session) { stopSession(); return; }
 
       const el = this.anchor && this.anchor.isConnected ? this.anchor : getTarget();
@@ -594,6 +614,7 @@
     },
 
     setMeta(text, kind) {
+      dock.sync();
       if (!this.els.meta) return;
       this.els.meta.textContent = text;
       this.els.meta.className = 'meta' + (kind ? ' ' + kind : '');
@@ -620,6 +641,8 @@
     },
 
     show(el) {
+      // 先取消上一次录入排队的自动收起，否则它会在本次打开后把面板关掉
+      this.cancelAutoHide();
       this.build();
       if (el) this.anchor = el;
       this.open = true;
@@ -642,9 +665,12 @@
       positionPanel();
       // 面板高度可能在渲染后才确定，稍后再校正一次
       requestAnimationFrame(positionPanel);
+      // 录入面板已展开，控制台收起成小圆钮，避免两个面板重叠
+      dock.setExpanded(false);
     },
 
     hide() {
+      this.cancelAutoHide();
       if (session) stopSession();
       this.open = false;
       // 保留手动粘贴的内容，关闭面板后重新打开还能继续用
@@ -655,6 +681,199 @@
       this.els = {};
     }
   };
+
+  /* ---------------- 右下角常驻控制台 ----------------
+   * 一个固定在视口右下角的小控件：默认收起成一个圆形按钮，
+   * 点开后显示当前定位的目标 + 快捷按钮（打开录入面板 / 开始录入 / 停止）。
+   * 只在顶层 frame 注入，避免 iframe 里重复出现。
+   */
+  const dock = {
+    host: null,
+    root: null,
+    els: {},
+    enabled: true,
+    expanded: false,
+
+    build() {
+      if (this.host && this.host.isConnected) return;
+      if (window.top !== window.self) return; // 只在最外层页面显示
+      const host = document.createElement('div');
+      host.setAttribute('data-zt-dock', '1');
+      host.style.cssText = 'all:initial;position:fixed;right:16px;bottom:16px;z-index:2147483646;';
+      const root = host.attachShadow({ mode: 'open' });
+      root.innerHTML = `
+        <style>
+          :host{all:initial}
+          .fab{
+            width:44px;height:44px;border-radius:50%;box-sizing:border-box;
+            display:flex;align-items:center;justify-content:center;cursor:pointer;
+            color:#fff;font:700 16px/1 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;
+            background:linear-gradient(145deg,#5b8bff,#2b56d6);
+            border:1px solid rgba(255,255,255,.22);
+            box-shadow:0 8px 24px rgba(12,16,28,.4);
+            user-select:none;
+          }
+          .fab:hover{filter:brightness(1.08)}
+          .win{
+            width:212px;box-sizing:border-box;
+            font:12px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;
+            color:#f3f5fa;background:rgba(26,30,41,.97);
+            border:1px solid rgba(255,255,255,.10);border-radius:12px;
+            box-shadow:0 12px 34px rgba(12,16,28,.42);
+            padding:9px 10px 10px;user-select:none;
+          }
+          .head{display:flex;align-items:center;gap:7px;margin-bottom:7px}
+          .ico{
+            width:15px;height:15px;border-radius:5px;flex:none;
+            background:linear-gradient(145deg,#5b8bff,#2b56d6);position:relative;
+          }
+          .ico::before{
+            content:"";position:absolute;left:4px;top:4px;width:5px;height:1.6px;border-radius:2px;
+            background:#fff;box-shadow:0 3px 0 #fff,0 6px 0 #fff;
+          }
+          .ttl{font-weight:600;font-size:12px;letter-spacing:.2px}
+          .mini{
+            all:unset;margin-left:auto;width:18px;height:18px;line-height:18px;text-align:center;
+            border-radius:5px;color:#9aa4bd;cursor:pointer;font-size:12px;
+          }
+          .mini:hover{background:rgba(255,255,255,.1);color:#fff}
+          .target{
+            font-size:11px;color:#9aa4bd;white-space:nowrap;overflow:hidden;
+            text-overflow:ellipsis;margin-bottom:8px;padding:5px 7px;
+            background:rgba(255,255,255,.05);border-radius:6px;
+          }
+          .row{display:flex;gap:6px;margin-bottom:6px}
+          button.ctl{
+            all:unset;flex:1;text-align:center;cursor:pointer;border-radius:7px;
+            padding:7px 0;font-size:11.5px;font-weight:500;
+          }
+          .primary{background:#3d6fff;color:#fff}
+          .primary:hover{filter:brightness(1.08)}
+          .ghost{background:rgba(255,255,255,.10);color:#e8ecf6}
+          .ghost:hover{background:rgba(255,255,255,.17)}
+          .stop{background:#d9534f;color:#fff}
+          .status{font-size:10.5px;color:#8f9ab4;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+          [hidden]{display:none !important}
+        </style>
+        <div class="fab" id="fab" title="逐字录入控制台">录</div>
+        <div class="win" id="win" hidden>
+          <div class="head">
+            <span class="ico"></span>
+            <span class="ttl">逐字录入</span>
+            <button class="mini" id="mini" title="收起">✕</button>
+          </div>
+          <div class="target" id="target">未定位输入框</div>
+          <div class="row">
+            <button class="ctl primary" id="openPanel">录入面板</button>
+            <button class="ctl ghost" id="start">开始录入</button>
+          </div>
+          <div class="status" id="status">点一下要填的输入框</div>
+        </div>`;
+
+      this.host = host;
+      this.root = root;
+      this.els = {
+        fab: root.getElementById('fab'),
+        win: root.getElementById('win'),
+        target: root.getElementById('target'),
+        openPanel: root.getElementById('openPanel'),
+        start: root.getElementById('start'),
+        status: root.getElementById('status'),
+        mini: root.getElementById('mini')
+      };
+
+      // 点控件时不抢走目标输入框的焦点
+      const keep = (e) => e.preventDefault();
+      host.addEventListener('pointerdown', keep, true);
+      host.addEventListener('mousedown', keep, true);
+
+      this.els.fab.addEventListener('click', () => this.setExpanded(true));
+      this.els.mini.addEventListener('click', () => this.setExpanded(false));
+      this.els.openPanel.addEventListener('click', () => this.togglePanel());
+      this.els.start.addEventListener('click', () => this.handleStart());
+
+      (document.body || document.documentElement).appendChild(host);
+      this.sync();
+    },
+
+    setEnabled(on) {
+      this.enabled = !!on;
+      if (!this.enabled) {
+        if (this.host && this.host.parentNode) this.host.parentNode.removeChild(this.host);
+        this.host = null;
+        this.root = null;
+        this.els = {};
+        return;
+      }
+      this.build();
+    },
+
+    setExpanded(v) {
+      this.expanded = !!v;
+      if (!this.els.fab) return;
+      this.els.fab.hidden = this.expanded;
+      this.els.win.hidden = !this.expanded;
+      if (this.expanded) this.sync();
+    },
+
+    sync() {
+      if (!this.els.target) return;
+      const el = getTarget();
+      if (el) {
+        const d = describe(el);
+        this.els.target.textContent = `目标：${d.placeholder || d.label}`;
+        this.els.target.title = this.els.target.textContent;
+      } else {
+        this.els.target.textContent = '未定位输入框';
+        this.els.target.title = '';
+      }
+      const typing = !!session;
+      this.els.start.textContent = typing ? '停止录入' : '开始录入';
+      this.els.start.className = 'ctl ' + (typing ? 'stop' : 'ghost');
+      if (session) {
+        const n = Array.from(this.buffer || '').length;
+        this.els.status.textContent = `录入中…`;
+      } else if (panel.buffer) {
+        this.els.status.textContent = `已就绪 ${Array.from(panel.buffer).length} 字`;
+      } else {
+        this.els.status.textContent = '点一下要填的输入框';
+      }
+    },
+
+    togglePanel() {
+      if (panel.open) {
+        panel.hide();
+        return;
+      }
+      const el = getTarget();
+      if (el) panel.show(el);
+      else panel.show();
+      this.sync();
+    },
+
+    handleStart() {
+      if (session) {
+        stopSession();
+        this.sync();
+        return;
+      }
+      if (!panel.open) {
+        const el = getTarget();
+        if (el) panel.show(el);
+      }
+      panel.handleGo().then(() => this.sync()).catch(() => {});
+    }
+  };
+
+  // 首次按设置决定是否创建控制台（默认开启）
+  chrome.storage.local.get(['zt_dock'], (o) => {
+    dock.setEnabled(o.zt_dock !== false);
+  });
+  chrome.storage.onChanged.addListener((ch) => {
+    if (Object.prototype.hasOwnProperty.call(ch, 'zt_dock')) {
+      dock.setEnabled(ch.zt_dock.newValue !== false);
+    }
+  });
 
   function positionPanel() {
     const host = panel.host;

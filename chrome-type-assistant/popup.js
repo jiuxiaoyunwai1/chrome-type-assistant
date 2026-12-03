@@ -91,6 +91,7 @@ async function showPanel(auto) {
 function initType(saved) {
   $('speed').value = (saved.zt_speed && SPEEDS[saved.zt_speed]) ? saved.zt_speed : 'normal';
   $('clear').checked = !!saved.zt_clear;
+  $('dock').checked = saved.zt_dock !== false;
   if (typeof saved.zt_text === 'string' && saved.zt_text) $('text').value = saved.zt_text;
   updateCount();
 
@@ -109,6 +110,7 @@ function bindTypeEvents() {
 
   $('speed').addEventListener('change', () => chrome.storage.local.set({ zt_speed: $('speed').value }));
   $('clear').addEventListener('change', () => chrome.storage.local.set({ zt_clear: $('clear').checked }));
+  $('dock').addEventListener('change', () => chrome.storage.local.set({ zt_dock: $('dock').checked }));
   $('text').addEventListener('input', () => {
     updateCount();
     chrome.storage.local.set({ zt_text: $('text').value });
@@ -445,7 +447,7 @@ function bindShotEvents() {
   $('pageTitle').title = tab && tab.url ? tab.url : '';
 
   const saved = await chrome.storage.local.get({
-    zt_speed: 'normal', zt_clear: false, zt_text: '', zt_last_tab: 'type',
+    zt_speed: 'normal', zt_clear: false, zt_dock: true, zt_text: '', zt_last_tab: 'type',
     dpr: 2, format: 'png', hide: '', prescroll: true, saveas: false,
   });
 
