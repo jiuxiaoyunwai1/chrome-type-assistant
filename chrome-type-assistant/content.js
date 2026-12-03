@@ -130,9 +130,11 @@
     publishState(true);
 
     if (changed) {
-      // 换了输入框：本地正在跑的会话立刻终止，同时让后台把其它 frame 的会话也停掉
-      if (session) stopSession();
+      // 录入脚本自己 focus 同一个目标时，不能被当成"用户换框"而中断会话
+      if (session && session.el !== node) stopSession();
       bg({ type: 'ZT_STOP_OTHERS' });
+      // 换题后，上一题留下的答案不能带进新题
+      if (panel.bufferOwner && panel.bufferOwner !== node) panel.dropBuffer();
       if (panel.open && panel.anchor !== node) {
         panel.anchor = node;
         const d = describe(node);
@@ -348,7 +350,7 @@
 
   async function runTyping(el, rawText, opts) {
     stopSession();
-    const s = { stop: false };
+    const s = { stop: false, el };
     session = s;
 
     const perChar = Math.max(0, Number(opts && opts.delay) || 0);
@@ -406,8 +408,17 @@
     open: false,
     anchor: null,
     buffer: '',
+    bufferOwner: null, // buffer 属于哪个输入框；换题后旧答案必须丢弃
     els: {},
     timer: 0,
+
+    // 丢弃上一题留下的内容，并同步清空面板输入框与计数
+    dropBuffer() {
+      this.buffer = '';
+      this.bufferOwner = null;
+      if (this.els.paste) this.els.paste.value = '';
+      if (this.els.cnt) this.els.cnt.textContent = '';
+    },
 
     build() {
       if (this.host && this.host.isConnected) return;
@@ -518,6 +529,7 @@
 
       this.els.paste.addEventListener('input', () => {
         this.buffer = this.els.paste.value;
+        this.bufferOwner = this.anchor; // 标记这段内容属于当前目标框
         const n = Array.from(this.buffer).length;
         this.els.cnt.textContent = n ? String(n) : '';
         if (n) this.setMeta(`目标：${this.targetLabel || '输入框'} · 已粘贴 ${n} 个字符`);
@@ -538,6 +550,7 @@
         return;
       }
       this.buffer = text;
+      this.bufferOwner = this.anchor;
       if (this.els.paste) this.els.paste.value = text;
       this.setMeta(`已读取 ${Array.from(text).length} 个字符`);
       this.els.cnt.textContent = `${Array.from(text).length}`;
@@ -555,7 +568,12 @@
         return;
       }
       this.anchor = el;
-
+      // 目标换了但内容还是上一题的：丢弃，要求重新粘贴
+      if (this.buffer && this.bufferOwner && this.bufferOwner !== el) {
+        this.dropBuffer();
+        this.setMeta('已切换到新输入框，请重新粘贴内容', 'err');
+        return;
+      }
       if (!this.buffer) {
         this.setMeta('正在读取剪贴板…');
         const text = await readClipboard();
@@ -564,6 +582,7 @@
           return;
         }
         this.buffer = text;
+        this.bufferOwner = el;
         if (this.els.paste) this.els.paste.value = text;
         this.els.cnt.textContent = `${Array.from(text).length}`;
       }
@@ -604,6 +623,9 @@
       this.build();
       if (el) this.anchor = el;
       this.open = true;
+      if (this.anchor && this.buffer && this.bufferOwner && this.bufferOwner !== this.anchor) {
+        this.dropBuffer();
+      }
       this.buffer = this.buffer || '';
       if (this.els.paste) this.els.paste.value = this.buffer;
       this.setState('idle');
@@ -711,6 +733,7 @@
       if (!panel.open) panel.show(el);
       if (msg.text) {
         panel.buffer = msg.text;
+        panel.bufferOwner = el;
         if (panel.els.paste) panel.els.paste.value = msg.text;
       }
       runTyping(el, msg.text, msg.opts).catch(() => {});
