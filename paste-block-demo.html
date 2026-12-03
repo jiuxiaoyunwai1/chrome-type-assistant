@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>禁止粘贴测试页 · 逐字录入助手</title>
+<style>
+  body{font:14px/1.6 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;max-width:720px;margin:32px auto 80px;padding:0 16px;color:#1b2030}
+  h1{font-size:19px;margin:0 0 10px}
+  h2{font-size:14px;margin:26px 0 8px;color:#38405a}
+  input,textarea{border:1px solid #cbd2e0;border-radius:8px;font:inherit;padding:8px 10px;outline:none;background:#fff}
+  input:focus,textarea:focus{border-color:#2e6bff;box-shadow:0 0 0 3px #2e6bff26}
+  input{width:100%}
+  textarea{width:100%;height:80px}
+  .banner{background:#fff3f3;border:1px solid #ffc9c9;color:#b32424;padding:9px 12px;border-radius:9px;font-size:12.5px}
+  .hint{color:#6b7285;font-size:12px;margin:6px 0 0}
+  .q{border:1px solid #e6e9f2;border-radius:12px;padding:12px;margin-bottom:12px}
+  .q .cap{font-size:12.5px;color:#6b7285;margin-bottom:8px}
+  iframe{width:100%;height:96px;border:0;display:block;border-radius:8px}
+  #log{background:#f6f7fb;border-radius:9px;padding:9px 11px;font:12px/1.6 ui-monospace,monospace;color:#444;max-height:130px;overflow:auto;white-space:pre-wrap;margin-top:8px}
+</style>
+</head>
+<body>
+  <h1>禁止粘贴测试页</h1>
+  <p class="banner">本页所有输入框都拦截 paste / 右键 / Ctrl+V，普通粘贴无法输入内容。</p>
+
+  <h2>场景一：两道题分别在独立的 iframe 里（最容易出现"两个框同时进字"）</h2>
+  <div class="q">
+    <div class="cap">题目 1（iframe）</div>
+    <iframe id="f1"></iframe>
+  </div>
+  <div class="q">
+    <div class="cap">题目 2（iframe）</div>
+    <iframe id="f2"></iframe>
+  </div>
+
+  <h2>场景二：同一页面里连续的多个输入框</h2>
+  <input id="q3" type="text" placeholder="第三个输入框" data-test="q3" />
+  <p class="hint">往下还有两个框，用来验证"换框后不会打回上一个框"。</p>
+  <div style="margin-top:10px"><input id="q4" type="text" placeholder="第四个输入框" data-test="q4" /></div>
+  <div style="margin-top:10px"><textarea id="q5" data-test="q5" placeholder="第五个：多行文本域"></textarea></div>
+
+  <h2>事件日志</h2>
+  <div id="log"></div>
+
+<script>
+  const logEl = document.getElementById('log');
+  const log = (s) => {
+    const lines = logEl.textContent ? logEl.textContent.split('\n') : [];
+    if (lines.length > 40) logEl.textContent = '';
+    logEl.textContent += s + '\n';
+  };
+
+  function lockPaste(el, name) {
+    el.addEventListener('paste', (e) => { e.preventDefault(); log(`[${name}] paste 被拦截`); });
+    el.addEventListener('contextmenu', (e) => { e.preventDefault(); log(`[${name}] 右键被拦截`); });
+    el.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && String(e.key).toLowerCase() === 'v') {
+        e.preventDefault();
+        log(`[${name}] Ctrl/Cmd+V 被拦截`);
+      }
+    });
+    el.addEventListener('input', () => log(`[${name}] input`));
+  }
+
+  ['q3', 'q4', 'q5'].forEach((id) => lockPaste(document.getElementById(id), id));
+
+  const FRAME_HTML = (id, placeholder) => `<!DOCTYPE html><html><head><meta charset="utf-8">
+    <style>body{margin:0;font:13px/1.5 -apple-system,"PingFang SC",sans-serif;padding:8px}
+    input{width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #cbd2e0;border-radius:8px;outline:none;font:inherit}
+    input:focus{border-color:#2e6bff;box-shadow:0 0 0 3px #2e6bff26}</style></head>
+    <body><input id="${id}" placeholder="${placeholder}"></body></html>`;
+
+  [['f1', 'a', '题目 1 的答案框'], ['f2', 'b', '题目 2 的答案框']].forEach(([frameId, inputId, ph]) => {
+    const f = document.getElementById(frameId);
+    f.srcdoc = FRAME_HTML(inputId, ph);
+    f.addEventListener('load', () => {
+      const doc = f.contentDocument;
+      const input = doc.getElementById(inputId);
+      if (!input) return;
+      input.addEventListener('paste', (e) => { e.preventDefault(); log(`[${inputId}] paste 被拦截`); });
+      input.addEventListener('input', () => log(`[${inputId}] input 长度=${input.value.length}`));
+    });
+  });
+
+  window.__result = () => ({
+    a: document.getElementById('f1').contentDocument.getElementById('a').value,
+    b: document.getElementById('f2').contentDocument.getElementById('b').value,
+    q3: document.getElementById('q3').value,
+    q4: document.getElementById('q4').value,
+    q5: document.getElementById('q5').value
+  });
+</script>
+</body>
+</html>

@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>逐字录入助手</title>
+<link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header class="head">
+    <span class="logo"></span>
+    <div>
+      <h1>逐字录入助手</h1>
+      <p class="sub">贴在输入框旁的逐字录入面板</p>
+    </div>
+  </header>
+
+  <div class="target" id="target">
+    <span class="dot"></span>
+    <span class="target-text">正在定位输入框…</span>
+  </div>
+
+  <button id="showPanel" class="primary big">在页面显示录入面板</button>
+  <p class="tip">面板会出现在你刚点过的输入框旁边：<b>读取剪贴板 → 开始录入</b>。</p>
+
+  <section class="settings">
+    <div class="row">
+      <label for="speed">录入速度</label>
+      <select id="speed">
+        <option value="slow">稳妥 · 90ms/字</option>
+        <option value="normal" selected>标准 · 45ms/字</option>
+        <option value="fast">快速 · 15ms/字</option>
+        <option value="turbo">极速 · 2ms/字</option>
+      </select>
+    </div>
+    <label class="check">
+      <input type="checkbox" id="clear" />
+      <span>录入前清空输入框原有内容</span>
+    </label>
+  </section>
+
+  <details class="fallback">
+    <summary>备用：直接粘贴内容录入</summary>
+    <textarea id="text" spellcheck="false" placeholder="面板读取剪贴板失败时，可把内容粘贴到这里"></textarea>
+    <div class="fallback-foot">
+      <span id="count">0 字</span>
+      <button id="start" class="ghost">开始录入</button>
+    </div>
+  </details>
+
+  <p class="status" id="status"></p>
+  <p class="note">用法：先在网页点一下目标输入框，再点工具栏图标。</p>
+
+  <script src="popup.js"></script>
+</body>
+</html>
